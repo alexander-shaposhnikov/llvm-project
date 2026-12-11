@@ -234,6 +234,197 @@ private:
   DataFlowSolver &solver;
 };
 
+/// Return the inferred `ConstantIntRanges` for `value` if it has a fixed-width
+/// signless integer element type (scalar, vector, or tensor), a matching
+/// bitwidth, and non-empty consistent signed/unsigned bounds.
+static std::optional<ConstantIntRanges>
+getFixedWidthIntRange(DataFlowSolver &solver, Value value) {
+  auto intType = dyn_cast<IntegerType>(getElementTypeOrSelf(value.getType()));
+  if (!intType || !intType.isSignless() || intType.getWidth() == 0)
+    return std::nullopt;
+
+  auto *maybeRange = solver.lookupState<IntegerValueRangeLattice>(value);
+  if (!maybeRange || maybeRange->getValue().isUninitialized())
+    return std::nullopt;
+
+  ConstantIntRanges range = maybeRange->getValue().getValue();
+  if (range.umin().getBitWidth() != intType.getWidth())
+    return std::nullopt;
+
+  auto isEmpty = [](const ConstantIntRanges &r) {
+    return r.umin().ugt(r.umax()) || r.smin().sgt(r.smax());
+  };
+  if (isEmpty(range))
+    return std::nullopt;
+
+  // Tighten signed and unsigned bounds against each other and reject
+  // contradictory (empty) ranges, e.g. from poison-producing ops.
+  range = range.intersection(
+      ConstantIntRanges::fromUnsigned(range.umin(), range.umax()));
+  if (isEmpty(range))
+    return std::nullopt;
+  range = range.intersection(
+      ConstantIntRanges::fromSigned(range.smin(), range.smax()));
+  if (isEmpty(range))
+    return std::nullopt;
+  range = range.intersection(
+      ConstantIntRanges::fromUnsigned(range.umin(), range.umax()));
+  if (isEmpty(range))
+    return std::nullopt;
+  return range;
+}
+
+/// Infer the `nneg` flag on `ArithNonNegFlagInterface` ops (`arith.extui` and
+/// `arith.uitofp`) when the operand is statically non-negative.
+/// `arith.index_castui` is skipped because integer range analysis assumes a
+/// 64-bit `index` representation, which is unsound on 32-bit `index` targets.
+struct InferNonNegFlag final
+    : OpInterfaceRewritePattern<ArithNonNegFlagInterface> {
+  InferNonNegFlag(MLIRContext *context, DataFlowSolver &s)
+      : OpInterfaceRewritePattern(context), solver(s) {}
+
+  LogicalResult matchAndRewrite(ArithNonNegFlagInterface op,
+                                PatternRewriter &rewriter) const override {
+    // TODO: Support index_castui once integer range inference can use the
+    // target index bitwidth, e.g. from DLTI.
+    if (isa<IndexCastUIOp>(op.getOperation()) || op.getNonNeg() ||
+        op->getNumOperands() != 1)
+      return failure();
+
+    std::optional<ConstantIntRanges> range =
+        getFixedWidthIntRange(solver, op->getOperand(0));
+    if (!range || !range->smin().isNonNegative())
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] { op.setNonNeg(true); });
+    return success();
+  }
+
+private:
+  DataFlowSolver &solver;
+};
+
+/// Infer `nuw` and `nsw` overflow flags on `ArithIntegerOverflowFlagsInterface`
+/// ops over fixed-width signless integers (scalar, vector, or tensor) when the
+/// inferred operand ranges guarantee that wraparound cannot occur.
+struct InferOverflowFlags final
+    : OpInterfaceRewritePattern<ArithIntegerOverflowFlagsInterface> {
+  InferOverflowFlags(MLIRContext *context, DataFlowSolver &s)
+      : OpInterfaceRewritePattern(context), solver(s) {}
+
+  LogicalResult matchAndRewrite(ArithIntegerOverflowFlagsInterface op,
+                                PatternRewriter &rewriter) const override {
+    IntegerOverflowFlags flags = op.getOverflowAttr().getValue();
+    bool hasNuw = bitEnumContainsAll(flags, IntegerOverflowFlags::nuw);
+    bool hasNsw = bitEnumContainsAll(flags, IntegerOverflowFlags::nsw);
+    if (hasNuw && hasNsw)
+      return failure();
+
+    bool inferNuw = false;
+    bool inferNsw = false;
+
+    if (auto truncOp = dyn_cast<TruncIOp>(op.getOperation())) {
+      auto dstIntType =
+          dyn_cast<IntegerType>(getElementTypeOrSelf(truncOp.getType()));
+      if (!dstIntType || !dstIntType.isSignless() || dstIntType.getWidth() == 0)
+        return failure();
+      std::optional<ConstantIntRanges> src =
+          getFixedWidthIntRange(solver, truncOp.getIn());
+      if (!src)
+        return failure();
+      unsigned dstWidth = dstIntType.getWidth();
+      if (!hasNsw)
+        inferNsw = src->smin().getSignificantBits() <= dstWidth &&
+                   src->smax().getSignificantBits() <= dstWidth;
+      if (!hasNuw)
+        inferNuw = src->umax().getActiveBits() <= dstWidth ||
+                   (hasNsw && src->smin().isNonNegative());
+    } else if (isa<AddIOp, SubIOp, MulIOp, ShLIOp>(op.getOperation())) {
+      std::optional<ConstantIntRanges> lhs =
+          getFixedWidthIntRange(solver, op->getOperand(0));
+      std::optional<ConstantIntRanges> rhs =
+          getFixedWidthIntRange(solver, op->getOperand(1));
+      if (!lhs || !rhs)
+        return failure();
+      unsigned width = lhs->umin().getBitWidth();
+      if (rhs->umin().getBitWidth() != width)
+        return failure();
+
+      if (isa<AddIOp>(op.getOperation())) {
+        if (!hasNsw) {
+          bool ovMin = false, ovMax = false;
+          (void)lhs->smin().sadd_ov(rhs->smin(), ovMin);
+          (void)lhs->smax().sadd_ov(rhs->smax(), ovMax);
+          inferNsw = !ovMin && !ovMax;
+        }
+        if (!hasNuw) {
+          bool ov = false;
+          (void)lhs->umax().uadd_ov(rhs->umax(), ov);
+          inferNuw = !ov;
+        }
+      } else if (isa<SubIOp>(op.getOperation())) {
+        if (!hasNsw) {
+          bool ovMin = false, ovMax = false;
+          (void)lhs->smin().ssub_ov(rhs->smax(), ovMin);
+          (void)lhs->smax().ssub_ov(rhs->smin(), ovMax);
+          inferNsw = !ovMin && !ovMax;
+        }
+        if (!hasNuw)
+          inferNuw = lhs->umin().uge(rhs->umax());
+      } else if (isa<MulIOp>(op.getOperation())) {
+        if (!hasNsw) {
+          bool ov0 = false, ov1 = false, ov2 = false, ov3 = false;
+          (void)lhs->smin().smul_ov(rhs->smin(), ov0);
+          (void)lhs->smin().smul_ov(rhs->smax(), ov1);
+          (void)lhs->smax().smul_ov(rhs->smin(), ov2);
+          (void)lhs->smax().smul_ov(rhs->smax(), ov3);
+          inferNsw = !ov0 && !ov1 && !ov2 && !ov3;
+        }
+        if (!hasNuw) {
+          bool ov = false;
+          (void)lhs->umax().umul_ov(rhs->umax(), ov);
+          inferNuw = !ov || (hasNsw && lhs->smin().isNonNegative() &&
+                             rhs->smin().isNonNegative());
+        }
+      } else if (isa<ShLIOp>(op.getOperation())) {
+        // Shift amounts >= bitwidth already produce poison, so only valid
+        // shift amounts in [0, width - 1] need to be checked for overflow.
+        if (rhs->umin().ult(width)) {
+          unsigned maxShift =
+              static_cast<unsigned>(rhs->umax().getLimitedValue(width - 1));
+          if (!hasNsw)
+            inferNsw = lhs->smin().getNumSignBits() > maxShift &&
+                       lhs->smax().getNumSignBits() > maxShift;
+          if (!hasNuw)
+            inferNuw = lhs->umax().countl_zero() >= maxShift;
+        }
+        if (!hasNuw && hasNsw && lhs->smin().isNonNegative())
+          inferNuw = true;
+      }
+    } else {
+      return failure();
+    }
+
+    IntegerOverflowFlags newFlags = flags;
+    if (inferNuw)
+      newFlags = newFlags | IntegerOverflowFlags::nuw;
+    if (inferNsw)
+      newFlags = newFlags | IntegerOverflowFlags::nsw;
+    if (newFlags == flags)
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op->setAttr(
+          op.getIntegerOverflowAttrName(),
+          IntegerOverflowFlagsAttr::get(rewriter.getContext(), newFlags));
+    });
+    return success();
+  }
+
+private:
+  DataFlowSolver &solver;
+};
+
 /// Gather ranges for all the values in `values`. Appends to the existing
 /// vector.
 static LogicalResult collectRanges(DataFlowSolver &solver, ValueRange values,
@@ -791,7 +982,8 @@ struct IntRangeNarrowingPass final
 void mlir::arith::populateIntRangeOptimizationsPatterns(
     RewritePatternSet &patterns, DataFlowSolver &solver) {
   patterns.add<MaterializeKnownConstantValues, DeleteTrivialRem<RemSIOp>,
-               DeleteTrivialRem<RemUIOp>>(patterns.getContext(), solver);
+               DeleteTrivialRem<RemUIOp>, InferNonNegFlag, InferOverflowFlags>(
+      patterns.getContext(), solver);
 }
 
 void mlir::arith::populateIntRangeNarrowingPatterns(

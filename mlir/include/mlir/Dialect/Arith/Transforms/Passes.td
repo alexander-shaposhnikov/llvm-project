@@ -65,9 +65,10 @@ def ArithUnsignedWhenEquivalentPass : Pass<"arith-unsigned-when-equivalent"> {
 def ArithIntRangeOpts : Pass<"int-range-optimizations"> {
   let summary = "Do optimizations based on integer range analysis";
   let description = [{
-    This pass runs integer range analysis and apllies optimizations based on its
-    results. It replaces operations with known-constant results with said constants,
-    rewrites `(0 <= %x < D) mod D` to `%x`.
+    This pass runs integer range analysis and applies optimizations based on its
+    results. It replaces operations with known-constant results with said
+    constants, rewrites `(0 <= %x < D) mod D` to `%x`, and infers `nneg` and
+    `nuw`/`nsw` flags on `arith` operations.
   }];
   // Explicitly depend on "arith" because this pass could create operations in
   // `arith` out of thin air in some cases.
