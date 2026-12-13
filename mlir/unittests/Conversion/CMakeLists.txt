@@ -1,1 +1,2 @@
+add_subdirectory(ArithAttrToLLVM)
 add_subdirectory(PDLToPDLInterp)

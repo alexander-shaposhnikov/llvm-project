@@ -1,0 +1,9 @@
+add_mlir_unittest(MLIRArithAttrToLLVMTests
+  AttrToLLVMConverterTest.cpp
+)
+mlir_target_link_libraries(MLIRArithAttrToLLVMTests
+  PRIVATE
+  MLIRArithAttrToLLVMConversion
+  MLIRArithDialect
+  MLIRLLVMDialect
+)

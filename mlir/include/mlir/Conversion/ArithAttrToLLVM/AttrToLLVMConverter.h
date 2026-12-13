@@ -14,7 +14,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMInterfaces.h"
 
 //===----------------------------------------------------------------------===//
-// Support for converting Arith FastMathFlags to LLVM FastmathFlags
+// Support for converting between Arith and LLVM attributes and flags
 //===----------------------------------------------------------------------===//
 
 namespace mlir {
@@ -23,14 +23,37 @@ namespace arith {
 LLVM::FastmathFlags
 convertArithFastMathFlagsToLLVM(arith::FastMathFlags arithFMF);
 
+/// Maps LLVM fastmath enum values to arithmetic enum values.
+arith::FastMathFlags
+convertLLVMFastMathFlagsToArith(LLVM::FastmathFlags llvmFMF);
+
 /// Creates an LLVM fastmath attribute from a given arithmetic fastmath
 /// attribute.
 LLVM::FastmathFlagsAttr
 convertArithFastMathAttrToLLVM(arith::FastMathFlagsAttr fmfAttr);
 
+/// Creates an arithmetic fastmath attribute from a given LLVM fastmath
+/// attribute.
+arith::FastMathFlagsAttr
+convertLLVMFastMathAttrToArith(LLVM::FastmathFlagsAttr fmfAttr);
+
 /// Maps arithmetic overflow enum values to LLVM enum values.
 LLVM::IntegerOverflowFlags
 convertArithOverflowFlagsToLLVM(arith::IntegerOverflowFlags arithFlags);
+
+/// Maps LLVM overflow enum values to arithmetic enum values.
+arith::IntegerOverflowFlags
+convertLLVMOverflowFlagsToArith(LLVM::IntegerOverflowFlags llvmFlags);
+
+/// Creates an LLVM overflow attribute from a given arithmetic overflow
+/// attribute.
+LLVM::IntegerOverflowFlagsAttr
+convertArithOverflowAttrToLLVM(arith::IntegerOverflowFlagsAttr overflowAttr);
+
+/// Creates an arithmetic overflow attribute from a given LLVM overflow
+/// attribute.
+arith::IntegerOverflowFlagsAttr
+convertLLVMOverflowAttrToArith(LLVM::IntegerOverflowFlagsAttr overflowAttr);
 
 /// Creates an LLVM rounding mode enum value from a given arithmetic rounding
 /// mode enum value.
@@ -97,16 +120,13 @@ class AttrConvertOverflowToLLVM {
 public:
   AttrConvertOverflowToLLVM(SourceOp srcOp)
       : convertedAttr(srcOp->getDiscardableAttrDictionary()) {
-    using IntegerOverflowFlagsAttr = LLVM::IntegerOverflowFlagsAttr;
-
     if (auto arithAttr = srcOp.getOverflowAttr()) {
-      auto llvmFlag = convertArithOverflowFlagsToLLVM(arithAttr.getValue());
       // Create a dictionary attribute holding the overflow flags property.
       // (In the LLVM dialect, the overflow flags are a property, not an
       // attribute.)
       MLIRContext *ctx = srcOp.getOperation()->getContext();
       Builder b(ctx);
-      auto llvmFlagAttr = IntegerOverflowFlagsAttr::get(ctx, llvmFlag);
+      auto llvmFlagAttr = convertArithOverflowAttrToLLVM(arithAttr);
       StringRef llvmAttrName = TargetOp::getOverflowFlagsAttrName();
       NamedAttribute attr{llvmAttrName, llvmFlagAttr};
       // Set the properties attribute of the operation state so that the
